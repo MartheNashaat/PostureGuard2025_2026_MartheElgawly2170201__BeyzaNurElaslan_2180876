@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import '../models/posture_status.dart';
 import '../services/camera_service.dart';
@@ -52,17 +53,92 @@ class _CalibrationScreenState extends State<CalibrationScreen>
     _initCamera();
   }
 
-  Future<void> _initCamera() async {
+  // True while the system permission dialog is open; the dialog itself
+  // pauses/resumes the app and those events must not touch the camera.
+  bool _requestingPermission = false;
+  bool _permissionDenied = false;
+
+  // Every camera start/stop runs through this chain, one after another, so
+  // a stop can never land in the middle of a start (or the other way round).
+  Future<void> _cameraOps = Future.value();
+
+  Future<void> _enqueueCameraOp(Future<void> Function() op) {
+    _cameraOps = _cameraOps.then((_) => op()).catchError((Object e) {
+      debugPrint('CalibrationScreen: camera op error: $e');
+    });
+    return _cameraOps;
+  }
+
+  Future<void> _initCamera() => _enqueueCameraOp(_startCamera);
+
+  Completer<void>? _resumedWaiter;
+
+  /// Completes once the app is in the foreground and a frame has been drawn.
+  Future<void> _waitUntilResumed() async {
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _resumedWaiter ??= Completer<void>();
+      await _resumedWaiter!.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {},
+      );
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    await Future.delayed(const Duration(milliseconds: 300));
+  }
+
+  Future<void> _stopCamera() => _enqueueCameraOp(_cameraService.dispose);
+
+  Future<void> _startCamera() async {
+    if (!mounted) return;
+    if (_cameraService.isInitialized) {
+      setState(() => _isLoading = false);
+      return;
+    }
+    _requestingPermission = true;
+    final PermissionStatus status;
     try {
-      await _cameraService.initialize();
-      _startDetection();
-      if (mounted) setState(() => _isLoading = false);
-    } catch (e) {
+      status = await Permission.camera.request();
+    } finally {
+      _requestingPermission = false;
+    }
+    if (!status.isGranted) {
       if (mounted) {
         setState(() {
           _isLoading = false;
-          _error = 'Camera error: $e';
+          _permissionDenied = true;
+          _error = 'PostureGuard needs camera access to check your posture. '
+              'Please allow the camera permission and try again.';
         });
+      }
+      return;
+    }
+    _permissionDenied = false;
+    // The camera preview can only attach once the app is back in the
+    // foreground; starting while the permission dialog is still closing
+    // fails with "flutterSurfaceProducer ... has not yet been initialized".
+    await _waitUntilResumed();
+    // Automatic retries for a first open that still races the system.
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await _waitUntilResumed();
+        await _cameraService.initialize();
+        if (!mounted) return;
+        _startDetection();
+        setState(() => _isLoading = false);
+        return;
+      } catch (e) {
+        debugPrint('CalibrationScreen: camera start attempt $attempt failed: $e');
+        await _cameraService.dispose();
+        if (attempt < 3) {
+          await Future.delayed(const Duration(milliseconds: 700));
+          continue;
+        }
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _error = 'Camera error: $e';
+          });
+        }
       }
     }
   }
@@ -243,6 +319,11 @@ Future<void> _finishCalibration() async {
 }
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _resumedWaiter != null) {
+      _resumedWaiter!.complete();
+      _resumedWaiter = null;
+    }
+    if (_requestingPermission) return;
     if (state == AppLifecycleState.inactive) {
       _countdownTimer?.cancel();
       _accelSub?.cancel();
@@ -257,7 +338,7 @@ Future<void> _finishCalibration() async {
           _samplesCollected = 0;
         }
       });
-      _cameraService.dispose();
+      _stopCamera();
     } else if (state == AppLifecycleState.resumed) {
       if (mounted) setState(() { _isLoading = true; _error = null; });
       _initCamera();
@@ -283,7 +364,9 @@ Future<void> _finishCalibration() async {
   }
 
   Widget _buildBody() {
-    if (_isLoading) {
+    // Never build the preview without a live controller (gray screen in release).
+    if (_isLoading ||
+        (_error == null && !_cameraService.isInitialized)) {
       return const Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -320,6 +403,13 @@ Future<void> _finishCalibration() async {
                 },
                 child: const Text('Retry'),
               ),
+              if (_permissionDenied) ...[
+                const SizedBox(height: 12),
+                TextButton(
+                  onPressed: openAppSettings,
+                  child: const Text('Open settings'),
+                ),
+              ],
             ],
           ),
         ),
